@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#141519">
+  <title>Кадр · Студия коротких видео</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico">
+  <link rel="icon" type="image/png" sizes="64x64" href="/favicon-64.png">
+  <link rel="apple-touch-icon" href="/kadr_icon_1024.png">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="#overview"><img src="/kadr_icon_1024.png" alt="Кадр" width="32" height="32" style="border-radius:9px;display:block"><span>Кадр</span></a>
+    <nav aria-label="Разделы">
+      <a href="#overview"><span aria-hidden="true">▦</span>Обзор</a>
+      <a href="#ideas"><span aria-hidden="true">⌁</span>Поиск тем</a>
+      <a href="#drafts"><span aria-hidden="true">▤</span>Черновики</a>
+      <a href="#analytics"><span aria-hidden="true">▥</span>YouTube</a>
+      <a href="#tiktok"><span aria-hidden="true">♪</span>TikTok</a>
+      <a href="#settings"><span aria-hidden="true">⚙</span>Настройки</a>
+    </nav>
+    <div class="workspace"><span class="workspace-icon">K</span><div><strong id="channel-name">My Studio</strong><small>Creator Workspace</small></div></div>
+    <footer class="policy-links"><a href="/terms">Условия использования</a><a href="/privacy">Конфиденциальность</a></footer>
+  </aside>
+  <main>
+    <header class="topbar"><span>Студия коротких видео</span><a class="connection" href="#settings" id="connection"><i></i>Локальный режим</a></header>
+    <div class="page" id="page" tabindex="-1">
+      <div class="intro"><h1>Обзор</h1></div>
+      <p class="muted" role="status">Загружаем студию…</p>
+    </div>
+  </main>
+  <div class="toast" id="toast" hidden role="status"></div>
+  <dialog id="dialog">
+    <form method="dialog" id="dialog-form">
+      <div id="dialog-content"></div>
+      <div class="actions"><button value="cancel" class="button secondary">Отмена</button><button value="approve" class="button primary">Отправить на YouTube</button></div>
+    </form>
+  </dialog>
+</body>
+</html>
