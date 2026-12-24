@@ -61,7 +61,8 @@ class Store:
             cols = {row[1] for row in db.execute('PRAGMA table_info(jobs)')}
             for name, kind in (('tags', 'TEXT'), ('auto', 'INTEGER NOT NULL DEFAULT 0'),
                                ('auto_attempts', 'INTEGER NOT NULL DEFAULT 0'), ('auto_next', 'TEXT'),
-                               ('target', "TEXT NOT NULL DEFAULT 'youtube_ru'"), ('remote_url', 'TEXT')):
+                               ('target', "TEXT NOT NULL DEFAULT 'youtube_ru'"), ('remote_url', 'TEXT'),
+                               ('crosspost_group', 'TEXT'), ('qc_report', 'TEXT')):
                 if name not in cols:
                     db.execute(f'ALTER TABLE jobs ADD COLUMN {name} {kind}')
 

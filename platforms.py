@@ -1,12 +1,15 @@
 """Unified multi-platform publishers for Kadr Video Studio: youtube_en, vk (VK Clips), tiktok (Content Posting API v2).
 
-All secrets stay DPAPI-encrypted inside Store settings.
+All secrets stay DPAPI-encrypted inside Store settings. Existing RU youtube_ru flow stays untouched in google_api.py.
 Privacy guarantee for VK: wallpost=0 strictly — never posts to personal wall, feed, or stories!
 """
 import json
 import mimetypes
+import secrets
+import threading
 import time
 import uuid
+from datetime import timedelta
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -15,6 +18,7 @@ from urllib.request import Request, urlopen
 from google_api import APIError, DATA, TOKEN, UPLOAD, api_call, instant, now
 
 TARGETS = ('youtube_ru', 'youtube_en', 'vk', 'tiktok')
+YOUTUBE_EN_CHANNEL_ID = ''
 VK_DEFAULT_GROUP_ID = 0
 VK_API_VERSION = '5.199'
 TIKTOK_ROOT = 'https://open.tiktokapis.com/v2'
@@ -55,14 +59,12 @@ def _multipart_upload(url, field_name, file_path: Path, extra_fields=None, timeo
         raise APIError(exc.code, f'Upload error ({exc.code}): {msg[:300]}') from None
 
 
-# ── YouTube EN (secondary channel) ───────────────────────────────────────────
+# ── YouTube EN (YouTube EN) ────────────────────────────────────────────────────
 
-def import_youtube_en_token(store, token_path: str | Path, expected_channel_id: str | None = None) -> dict:
-    """Import a secondary YouTube OAuth token JSON into Kadr's DPAPI-encrypted store."""
-    p = Path(token_path)
-    if not p.is_file():
-        raise ValueError(f'Файл токена не найден: {p}')
-    tok = json.loads(p.read_text(encoding='utf-8'))
+def import_youtube_en_token_data(store, tok: dict) -> dict:
+    """Import an already-parsed YouTube EN OAuth token dict into Kadr's DPAPI-encrypted store."""
+    if not isinstance(tok, dict):
+        raise ValueError('Файл токена должен быть JSON-объектом.')
     if not tok.get('refresh_token') and not tok.get('access_token'):
         raise ValueError('В JSON отсутствует refresh_token / access_token.')
     store.set('google-en-token', tok, secret=True)
@@ -75,24 +77,33 @@ def import_youtube_en_token(store, token_path: str | Path, expected_channel_id: 
     items = data.get('items') or []
     if not items:
         store.set('google-en-token', None, secret=True)
-        raise APIError(403, 'Не найден YouTube-канал для указанного токена.')
-    if expected_channel_id and items[0]['id'] != expected_channel_id:
+        raise APIError(403, 'Не удалось определить YouTube-канал по этому токену.')
+    if YOUTUBE_EN_CHANNEL_ID and items[0]['id'] != YOUTUBE_EN_CHANNEL_ID:
         store.set('google-en-token', None, secret=True)
-        raise APIError(403, f"Токен не соответствует каналу {expected_channel_id}, получен: {items[0]['id']}.")
+        raise APIError(403, f"Токен не соответствует ожидаемому каналу ({YOUTUBE_EN_CHANNEL_ID}).")
     ch = {'id': items[0]['id'], 'title': items[0]['snippet']['title']}
     store.set('google-en-channel', ch)
     return ch
+
+
+def import_youtube_en_token(store, token_path: str | Path) -> dict:
+    """Import an existing YouTube EN OAuth token JSON file path into Kadr's DPAPI-encrypted store."""
+    p = Path(token_path)
+    if not p.is_file():
+        raise ValueError(f'Файл токена не найден: {p}')
+    tok = json.loads(p.read_text(encoding='utf-8'))
+    return import_youtube_en_token_data(store, tok)
 
 
 def youtube_en_access_token(store) -> str:
     cfg = store.get('google', {}, secret=True)
     tok = store.get('google-en-token', {}, secret=True)
     if not tok:
-        raise APIError(401, 'YouTube EN не подключён.')
+        raise APIError(401, 'YouTube EN (YouTube EN) не подключён.')
     if tok.get('access_token') and float(tok.get('expires_at', 0)) > time.time() + 60:
         return tok['access_token']
     if not tok.get('refresh_token') or not cfg.get('client_id'):
-        raise APIError(401, 'Обновите токен YouTube EN.')
+        raise APIError(401, 'Обновите токен YouTube EN (YouTube EN).')
     form = urlencode({
         'refresh_token': tok['refresh_token'],
         'client_id': cfg['client_id'],
@@ -111,16 +122,17 @@ def youtube_en_access_token(store) -> str:
 
 def upload_youtube_en(store, job, video_path: Path, cover_path: Path | None = None) -> dict:
     token = youtube_en_access_token(store)
-    expected = (store.get('google-en-channel') or {}).get('id')
     ch_data = api_call(
         f'{DATA}/channels',
         {'part': 'id', 'mine': 'true'},
         headers={'Authorization': f'Bearer {token}'},
     )[2]
     items = ch_data.get('items') or []
-    if not items or (expected and items[0]['id'] != expected):
+    if not items:
+        raise APIError(403, 'Не удалось подтвердить YouTube EN канал.')
+    en_id = (store.get('google-en-channel') or {}).get('id') or YOUTUBE_EN_CHANNEL_ID
+    if en_id and items[0]['id'] != en_id:
         raise APIError(403, 'SAFETY STOP: токен EN не соответствует подключённому каналу.')
-    channel_id = items[0]['id']
 
     tags = json.loads(job['tags']) if job.get('tags') else []
     status = {
@@ -187,20 +199,90 @@ def upload_youtube_en(store, job, video_path: Path, cover_path: Path | None = No
 
     return {
         'id': vid,
-        'channel': channel_id,
+        'channel': (store.get('google-en-channel') or {}).get('id') or YOUTUBE_EN_CHANNEL_ID or items[0]['id'],
         'remote_url': f'https://www.youtube.com/shorts/{vid}',
         'remote_state': res.get('status', {}).get('uploadStatus', 'uploaded'),
         'remote_privacy': res.get('status', {}).get('privacyStatus', status['privacyStatus']),
     }
 
 
-# ── VK Clips / VK Video (community only, wallpost=0!) ───────────────────────
+# ── VK Clips / VK Video (community only, wallpost=0!, auto-refreshing VK ID OAuth 2.1) ──
 
-def configure_vk(store, token: str, group_id: int = VK_DEFAULT_GROUP_ID) -> dict:
+VK_APP_ID = '54988398'
+_VK_LOCK = threading.Lock()
+
+
+def _save_vk_tokens(store, cfg: dict, tok_resp: dict, device_id: str | None = None, client_id: str | None = None) -> dict:
+    updated = dict(cfg or {})
+    updated['token'] = tok_resp['access_token']
+    if tok_resp.get('refresh_token'):
+        updated['refresh_token'] = tok_resp['refresh_token']
+    dev = device_id or tok_resp.get('device_id') or updated.get('device_id')
+    if dev:
+        updated['device_id'] = dev
+    cid = str(client_id or updated.get('client_id') or VK_APP_ID)
+    updated['client_id'] = cid
+    exp_in = tok_resp.get('expires_in')
+    if exp_in:
+        updated['expires_at'] = time.time() + int(exp_in) - 60
+    store.set('vk-config', updated, secret=True)
+    return updated
+
+
+def refresh_vk_token(store) -> str:
+    """Silently refresh VK ID OAuth 2.1 token using DPAPI-stored refresh_token + device_id (rotates token atomically)."""
+    with _VK_LOCK:
+        cfg = store.get('vk-config', {}, secret=True) or {}
+        rtok = cfg.get('refresh_token')
+        dev = cfg.get('device_id')
+        cid = str(cfg.get('client_id') or VK_APP_ID)
+        if not rtok or not dev:
+            raise APIError(401, 'VK refresh_token/device_id отсутствует — выполните один раз vk_oauth_setup.py.')
+        form = urlencode({
+            'grant_type': 'refresh_token',
+            'refresh_token': rtok,
+            'client_id': cid,
+            'device_id': dev,
+            'state': secrets.token_urlsafe(16),
+        }).encode()
+        res = api_call(
+            'https://id.vk.ru/oauth2/auth',
+            method='POST',
+            body=form,
+            headers={'Content-Type': 'application/x-www-form-urlencoded'},
+        )[2]
+        if not res.get('access_token'):
+            err = res.get('error_description') or res.get('error') or 'no access_token'
+            raise APIError(401, f'VK ID refresh failed: {err}')
+        _save_vk_tokens(store, cfg, res, device_id=dev, client_id=cid)
+        return res['access_token']
+
+
+def vk_access_token(store, min_ttl: int = 120) -> str:
+    """Return a valid VK access token, proactively refreshing via VK ID if near expiry."""
+    cfg = store.get('vk-config', {}, secret=True) or {}
+    tok = cfg.get('token')
+    exp = float(cfg.get('expires_at') or 0)
+    if tok and (not exp or exp > time.time() + min_ttl):
+        return tok
+    if cfg.get('refresh_token') and cfg.get('device_id'):
+        return refresh_vk_token(store)
+    if tok:
+        return tok
+    raise APIError(401, 'VK не подключён: добавьте токен через POST /api/platforms/vk.')
+
+
+def configure_vk(
+    store,
+    token: str,
+    group_id: int = VK_DEFAULT_GROUP_ID,
+    refresh_token: str | None = None,
+    device_id: str | None = None,
+    expires_in: int | None = None,
+    client_id: str | None = None,
+) -> dict:
     tok = (token or '').strip()
     gid = abs(int(group_id or VK_DEFAULT_GROUP_ID))
-    if not gid:
-        raise ValueError('Укажите числовой group_id сообщества VK.')
     if not tok or len(tok) < 20:
         raise ValueError('Укажите валидный токен сообщества/пользователя VK с правами video,groups.')
     # Verify token immediately via groups.getById (read-only)
@@ -210,32 +292,54 @@ def configure_vk(store, token: str, group_id: int = VK_DEFAULT_GROUP_ID) -> dict
     )[2]
     if 'error' in res:
         raise APIError(401, f"VK API: {res['error'].get('error_msg', 'ошибка токена')}")
-    store.set('vk-config', {'token': tok, 'group_id': gid}, secret=True)
+    cfg = {'token': tok, 'group_id': gid}
+    if refresh_token:
+        cfg['refresh_token'] = refresh_token.strip()
+    if device_id:
+        cfg['device_id'] = device_id.strip()
+    if client_id:
+        cfg['client_id'] = str(client_id).strip()
+    if expires_in:
+        cfg['expires_at'] = time.time() + int(expires_in) - 60
+    store.set('vk-config', cfg, secret=True)
     name = (res.get('response', {}).get('groups') or [{}])[0].get('name', f'club{gid}')
-    info = {'group_id': gid, 'name': name, 'url': f'https://vk.ru/club{gid}'}
+    info = {
+        'group_id': gid,
+        'name': name,
+        'url': f'https://vk.ru/club{gid}',
+        'auto_refresh': bool(cfg.get('refresh_token') and cfg.get('device_id')),
+    }
     store.set('vk-account', info)
     return info
 
 
 def upload_vk(store, job, video_path: Path) -> dict:
-    cfg = store.get('vk-config', {}, secret=True)
-    if not cfg.get('token'):
+    cfg = store.get('vk-config', {}, secret=True) or {}
+    if not cfg.get('token') and not cfg.get('refresh_token'):
         raise APIError(401, 'VK не подключён: добавьте токен через POST /api/platforms/vk.')
     gid = abs(int(cfg.get('group_id', VK_DEFAULT_GROUP_ID)))
     name = f"{job['title']}".strip()[:128]
     desc = f"{job['description']}".strip()[:5000]
-    params = {
-        'group_id': str(gid),
-        'name': name,
-        'description': desc,
-        'wallpost': '0',  # HARD RULE: NEVER post to personal wall/stories/feed!
-        'is_private': '0' if job.get('privacy', 'public') == 'public' else '1',
-        'access_token': cfg['token'],
-        'v': VK_API_VERSION,
-    }
-    created = api_call('https://api.vk.com/method/video.save', method='POST',
-                       body=urlencode(params).encode(),
-                       headers={'Content-Type': 'application/x-www-form-urlencoded'})[2]
+    tok = vk_access_token(store)
+    created = {}
+    for attempt in range(2):
+        params = {
+            'group_id': str(gid),
+            'name': name,
+            'description': desc,
+            'wallpost': '0',  # HARD RULE: NEVER post to personal wall/stories/feed!
+            'is_private': '0' if job.get('privacy', 'public') == 'public' else '1',
+            'access_token': tok,
+            'v': VK_API_VERSION,
+        }
+        created = api_call('https://api.vk.com/method/video.save', method='POST',
+                           body=urlencode(params).encode(),
+                           headers={'Content-Type': 'application/x-www-form-urlencoded'})[2]
+        err = created.get('error') or {}
+        if err.get('error_code') == 5 and attempt == 0:
+            tok = refresh_vk_token(store)
+            continue
+        break
     if 'error' in created:
         raise APIError(422, f"VK video.save: {created['error'].get('error_msg', 'ошибка')}")
     resp = created.get('response') or {}
@@ -248,6 +352,43 @@ def upload_vk(store, job, video_path: Path) -> dict:
         raise APIError(502, f"VK upload failed: {up_res['error']}")
     vid = video_id or up_res.get('video_id')
     url = f'https://vk.ru/video-{gid}_{vid}' if vid else f'https://vk.ru/club{gid}'
+    sched_raw = job.get('schedule')
+    sched_dt = instant(sched_raw) if sched_raw else None
+    if sched_dt and sched_dt > now() + timedelta(minutes=2):
+        if not vid:
+            raise APIError(502, 'VK не вернул video_id для отложенного поста сообщества.')
+        post_msg = f"{name}\n\n{desc}".strip()[:16000] if desc else name
+        pub_ts = int(sched_dt.timestamp())
+        post_res = {}
+        for attempt in range(2):
+            post_params = {
+                'owner_id': str(-gid),  # HARD RULE: negative owner_id = community wall ONLY, NEVER personal!
+                'from_group': '1',
+                'message': post_msg,
+                'attachments': f'video-{gid}_{vid}',
+                'publish_date': str(pub_ts),
+                'access_token': tok,
+                'v': VK_API_VERSION,
+            }
+            post_res = api_call('https://api.vk.com/method/wall.post', method='POST',
+                                body=urlencode(post_params).encode(),
+                                headers={'Content-Type': 'application/x-www-form-urlencoded'})[2]
+            err = post_res.get('error') or {}
+            if err.get('error_code') == 5 and attempt == 0:
+                tok = refresh_vk_token(store)
+                continue
+            break
+        if 'error' in post_res:
+            raise APIError(422, f"VK wall.post (отложка): {post_res['error'].get('error_msg', 'ошибка')} (видео сохранено: {url})")
+        post_id = (post_res.get('response') or {}).get('post_id')
+        post_url = f'https://vk.ru/wall-{gid}_{post_id}' if post_id else url
+        return {
+            'id': None,
+            'channel': f'vk:{gid}',
+            'remote_url': post_url,
+            'remote_state': 'postponed',
+            'remote_privacy': 'scheduled',
+        }
     return {
         'id': None,
         'channel': f'vk:{gid}',
@@ -486,7 +627,7 @@ def platforms_status(store, google_client, tiktok_client) -> dict:
     try:
         ch = google_client.owned_channel()
         ru_ok = True
-        ru_reason = f"{ch.get('title', 'ФизСпор')} ({ch['id']})"
+        ru_reason = f"{ch.get('title', 'YouTube RU')} ({ch['id']})"
     except Exception as exc:
         ru_reason = str(exc)
 
@@ -497,7 +638,9 @@ def platforms_status(store, google_client, tiktok_client) -> dict:
 
     # VK
     vk_acct = store.get('vk-account')
-    vk_tok = bool(store.get('vk-config', {}, secret=True).get('token'))
+    vk_cfg = store.get('vk-config', {}, secret=True) or {}
+    vk_tok = bool(vk_cfg.get('token') or vk_cfg.get('refresh_token'))
+    vk_auto = bool(vk_cfg.get('refresh_token') and vk_cfg.get('device_id'))
     vk_ok = bool(vk_tok and vk_acct)
 
     # TikTok
@@ -511,11 +654,15 @@ def platforms_status(store, google_client, tiktok_client) -> dict:
         'youtube_ru': {'ready': ru_ok, 'detail': ru_reason},
         'youtube_en': {
             'ready': en_ok,
-            'detail': f"{en_acct['title']} ({en_acct['id']})" if en_ok else 'Import secondary YouTube OAuth token JSON',
+            'detail': f"{en_acct['title']} ({en_acct['id']})" if en_ok else 'Import OAuth token JSON',
         },
         'vk': {
             'ready': vk_ok,
-            'detail': f"{vk_acct['name']} (club{vk_acct['group_id']}, video.save, wallpost=0)" if vk_ok else 'Needs VK token (POST /api/platforms/vk)',
+            'auto_refresh': vk_auto,
+            'detail': (
+                f"{vk_acct['name']} (club{vk_acct['group_id']}, video.save, wallpost=0, {'auto-refresh' if vk_auto else 'no refresh_token'})"
+                if vk_ok else 'Needs VK token (POST /api/platforms/vk)'
+            ),
         },
         'tiktok': {
             'ready': tt_can_publish or tt_can_upload,

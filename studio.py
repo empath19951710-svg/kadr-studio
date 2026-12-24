@@ -1,5 +1,7 @@
 import hashlib
 import json
+import os
+import shutil
 import threading
 import uuid
 from datetime import timedelta
@@ -7,7 +9,7 @@ from pathlib import Path
 
 from google_api import APIError, CHANNEL_ID, VIDEO_ID, Google, duration_seconds, instant, iso, now
 from platforms import TARGETS, dispatch_upload, platforms_status
-from preflight import preflight_job
+from preflight import preflight_job, validate_qc_report
 from storage import Store
 
 
@@ -150,10 +152,13 @@ class Studio:
             "AND (auto_next IS NULL OR auto_next<=?) ORDER BY COALESCE(schedule,'9999'), updated", (iso(moment),))
         for job in rows:
             target = job.get('target') or 'youtube_ru'
-            if target in ('vk', 'tiktok'):
-                # VK video.save and TikTok do not accept future publishAt: Kadr holds them and posts right at slot time!
+            if target == 'tiktok':
+                # TikTok does not accept future publishAt: Kadr holds it until slot time.
                 if job['schedule'] and instant(job['schedule']) > moment:
                     continue
+            elif target == 'vk':
+                # VK uploads immediately into server-side community postponed queue (owner_id=-gid, from_group=1).
+                pass
             elif job['schedule'] and instant(job['schedule']) <= moment + AUTO_LEAD:
                 self.disarm(job, 'Автопубликация остановлена: до выпуска меньше 10 минут. Назначьте новое время.')
                 continue
@@ -216,6 +221,14 @@ class Studio:
     def redact(self, job):
         result = {key: value for key, value in job.items() if key not in ('session', 'source')}
         result['tags'] = json.loads(job['tags']) if job.get('tags') else []
+        qc_parsed = None
+        if job.get('qc_report'):
+            try:
+                qc_parsed = validate_qc_report(job['qc_report'])
+            except (ValueError, TypeError, json.JSONDecodeError):
+                qc_parsed = None
+        result['qc_report'] = qc_parsed
+        result['qc_status'] = qc_parsed['status'] if qc_parsed else None
         for kind in ('video', 'cover'):
             result[kind] = bool(job[kind])
         cutoff = instant(job['published']) + timedelta(hours=24) if job.get('published') else None
@@ -249,6 +262,221 @@ class Studio:
                 self.store.execute('INSERT INTO jobs(id,title,description,privacy,audience,notify,schedule,tags,target) '
                                    'VALUES(?,?,?,?,?,?,?,?,?)', (id, *fields.values()))
         return self.redact(self.store.job(id))
+
+    def delete_draft(self, id):
+        with self.lock:
+            job = self.store.job(id)
+            if not job:
+                raise APIError(404, 'Черновик не найден.')
+            if job['state'] != 'draft':
+                raise APIError(409, 'Удалить можно только локальный черновик, который ещё не отправлялся.')
+            for kind in ('video', 'cover'):
+                name = job.get(kind)
+                if name:
+                    file = self.store.media / name
+                    try:
+                        if file.is_file():
+                            file.unlink()
+                    except OSError:
+                        pass
+            self.store.execute('DELETE FROM jobs WHERE id=?', (id,))
+        from cover_frames import cleanup_frames
+        cleanup_frames(self.store.media, id)
+        (self.store.media / f'{id}.qc_report.json').unlink(missing_ok=True)
+        return {'deleted': True, 'id': id}
+
+    def attach_qc(self, id, data):
+        normalized = validate_qc_report(data)
+        encoded = json.dumps(normalized, ensure_ascii=False)
+        with self.lock:
+            job = self.store.job(id)
+            if not job:
+                raise APIError(404, 'Черновик не найден.')
+            if job['state'] not in ('draft', 'retryable', 'review'):
+                raise APIError(409, 'Отчёт ОТК можно прикрепить только до завершения публикации.')
+            with self.store.connect() as db:
+                self.store.update_job(db, id, {'qc_report': encoded})
+            updated = self.store.job(id)
+        self.log(f'{id} QC report attached: {normalized["status"]}')
+        return {'job': self.redact(updated), 'qc': normalized}
+
+    def set_cover_from_frame(self, id, index):
+        from cover_frames import copy_frame_to_cover
+        with self.lock:
+            job = self.store.job(id)
+            if not job:
+                raise APIError(404, 'Черновик не найден.')
+            if job['state'] != 'draft':
+                raise APIError(409, 'Обложку можно менять только в черновике.')
+            if not job.get('video'):
+                raise ValueError('У черновика нет прикреплённого MP4.')
+            try:
+                new_cover = copy_frame_to_cover(self.store.media, id, int(index))
+            except FileNotFoundError as exc:
+                raise APIError(404, str(exc))
+            with self.store.connect() as db:
+                self.store.update_job(db, id, {'cover': new_cover, 'version': job['version'] + 1})
+            old_cover = job.get('cover')
+        if old_cover:
+            (self.store.media / old_cover).unlink(missing_ok=True)
+        return self.redact(self.store.job(id))
+
+    def _clone_media_file(self, src_name, new_job_id):
+        src = self.store.media / src_name
+        if not src.is_file() or src.stat().st_size == 0:
+            raise ValueError('Исходный медиафайл отсутствует или пуст на диске.')
+        dst_name = f'{new_job_id}-{uuid.uuid4().hex}{src.suffix}'
+        dst = self.store.media / dst_name
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+        return dst_name
+
+    def crosspost(self, source_id, data):
+        raw_targets = data.get('targets')
+        if not isinstance(raw_targets, list) or not raw_targets:
+            raise ValueError('Выберите хотя бы одну площадку для кросс-поста.')
+        schedule_mode = str(data.get('schedule_mode') or 'stagger').strip()
+        if schedule_mode not in ('same', 'stagger'):
+            raise ValueError('Режим расписания должен быть "same" или "stagger".')
+        stagger_raw = data.get('stagger_minutes', 15)
+        try:
+            stagger_minutes = int(stagger_raw)
+        except (TypeError, ValueError):
+            raise ValueError('Сдвиг расписания должен быть целым числом минут (0–1440).')
+        if not 0 <= stagger_minutes <= 1440:
+            raise ValueError('Сдвиг расписания должен быть в диапазоне от 0 до 1440 минут.')
+        copy_cover = bool(data.get('copy_cover', True))
+        overrides = data.get('overrides') or {}
+        if not isinstance(overrides, dict):
+            raise ValueError('Поле overrides должно быть объектом.')
+
+        with self.lock:
+            source = self.store.job(source_id)
+            if not source:
+                raise APIError(404, 'Исходный черновик не найден.')
+            if not source.get('video'):
+                raise ValueError('Сначала прикрепите MP4 к исходному черновику.')
+            source_target = source.get('target') or 'youtube_ru'
+            targets = []
+            seen = {source_target}
+            for item in raw_targets:
+                t = str(item or '').strip()
+                if t not in TARGETS:
+                    raise ValueError(f'Неизвестная площадка target={t}. Допустимо: {", ".join(TARGETS)}.')
+                if t in seen:
+                    continue
+                seen.add(t)
+                targets.append(t)
+            if not targets:
+                raise ValueError('Выберите хотя бы одну новую площадку, отличную от текущей.')
+
+            base_tags = json.loads(source['tags']) if source.get('tags') else None
+            base_schedule = instant(source['schedule']) if source.get('schedule') else None
+            group_id = source.get('crosspost_group') or uuid.uuid4().hex
+            prepared = []
+            for idx, target in enumerate(targets, start=1):
+                ov = overrides.get(target) or {}
+                if not isinstance(ov, dict):
+                    raise ValueError(f'overrides.{target} должен быть объектом.')
+                if 'schedule' in ov:
+                    sched_val = ov.get('schedule')
+                elif base_schedule is not None:
+                    delta = timedelta(minutes=0 if schedule_mode == 'same' else idx * stagger_minutes)
+                    sched_val = iso(base_schedule + delta)
+                else:
+                    sched_val = None
+                tags_val = ov['tags'] if 'tags' in ov else base_tags
+                if isinstance(tags_val, str):
+                    tags_val = [s.strip() for s in tags_val.split(',') if s.strip()] or None
+                payload = {
+                    'title': ov.get('title', source['title']),
+                    'description': ov.get('description', source['description']),
+                    'privacy': ov.get('privacy', source['privacy']),
+                    'audience': bool(ov.get('audience', source['audience'])),
+                    'notify': bool(ov.get('notify', source['notify'])),
+                    'schedule': sched_val,
+                    'tags': tags_val,
+                    'target': target,
+                }
+                fields = parse_job(payload)
+                pf_preview = preflight_job({**fields, 'id': 'preview', 'state': 'draft', 'video': source['video'],
+                                            'cover': source.get('cover') if copy_cover else None})
+                hard_errors = [e for e in pf_preview['errors'] if e.startswith('competitor_boilerplate:')]
+                if hard_errors:
+                    raise ValueError(f'[{target}] {hard_errors[0]}')
+                prepared.append((target, fields))
+
+            created_ids = []
+            created_files = []
+            try:
+                for target, fields in prepared:
+                    new_id = uuid.uuid4().hex
+                    video_copy = self._clone_media_file(source['video'], new_id)
+                    created_files.append(video_copy)
+                    cover_copy = None
+                    if copy_cover and source.get('cover'):
+                        cover_copy = self._clone_media_file(source['cover'], new_id)
+                        created_files.append(cover_copy)
+                    self.store.execute(
+                        'INSERT INTO jobs(id,title,description,privacy,audience,notify,schedule,tags,target,'
+                        'video,cover,auto,crosspost_group,qc_report) VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?,?)',
+                        (new_id, fields['title'], fields['description'], fields['privacy'],
+                         fields['audience'], fields['notify'], fields['schedule'], fields['tags'],
+                         target, video_copy, cover_copy, group_id, source.get('qc_report')),
+                    )
+                    created_ids.append(new_id)
+                if source.get('crosspost_group') != group_id:
+                    with self.store.connect() as db:
+                        self.store.update_job(db, source_id, {'crosspost_group': group_id})
+            except Exception:
+                for cid in created_ids:
+                    self.store.execute('DELETE FROM jobs WHERE id=?', (cid,))
+                for fname in created_files:
+                    (self.store.media / fname).unlink(missing_ok=True)
+                raise
+
+        own_ids = {
+            r['youtube_id']
+            for r in self.store.rows('SELECT youtube_id FROM jobs WHERE youtube_id IS NOT NULL')
+            if r.get('youtube_id')
+        }
+        source_redacted = self.redact(self.store.job(source_id))
+        created = []
+        pf_map = {source_target: preflight_job(self.store.job(source_id), media_dir=self.store.media, own_youtube_ids=own_ids)}
+        warnings_list = []
+        tiktok_job_id = source_id if source_target == 'tiktok' else None
+        for cid in created_ids:
+            row = self.store.job(cid)
+            t = row['target']
+            pf = preflight_job(row, media_dir=self.store.media, own_youtube_ids=own_ids)
+            pf_map[t] = pf
+            if t == 'tiktok':
+                tiktok_job_id = cid
+                tt_cap_err = [e for e in pf['errors'] if e.startswith('tiktok_caption_too_long:')]
+                if tt_cap_err:
+                    warnings_list.append(
+                        f'TikTok: подпись превышает лимит 2200 символов ({tt_cap_err[0].split(": ", 1)[-1]}). '
+                        'Черновик создан — обязательно сократите заголовок/подпись во вкладке «TikTok».'
+                    )
+            for w in pf['warnings']:
+                warnings_list.append(f'[{t}] {w}')
+            created.append(self.redact(row))
+
+        self.log(f'{source_id} кросс-пост ({group_id}, mode={schedule_mode}, step={stagger_minutes}м) -> {", ".join(targets)}')
+        return {
+            'group_id': group_id,
+            'schedule_mode': schedule_mode,
+            'stagger_minutes': stagger_minutes,
+            'copy_cover': copy_cover,
+            'source': source_redacted,
+            'created': created,
+            'preflight': pf_map,
+            'warnings': warnings_list,
+            'platforms': platforms_status(self.store, self.google, self.tiktok),
+            'tiktok_job_id': tiktok_job_id,
+        }
 
     def _upload_external(self, id):
         job = self.store.job(id)
@@ -348,12 +576,19 @@ class Studio:
                 if current['state'] != 'draft' or current['version'] != job['version']:
                     raise ValueError('Черновик изменился. Прикрепите файл снова.')
                 with self.store.connect() as db:
-                    self.store.update_job(db, id, {kind: name, 'version': job['version'] + 1})
+                    update_fields = {kind: name, 'version': job['version'] + 1}
+                    if kind == 'video':
+                        update_fields['qc_report'] = None
+                    self.store.update_job(db, id, update_fields)
         except Exception:
             path.unlink(missing_ok=True)
             raise
         if job[kind]:
-            (self.store.media / job[kind]).unlink(missing_ok=True)
+            old_path = self.store.media / job[kind]
+            old_path.unlink(missing_ok=True)
+            if kind == 'video':
+                old_path.with_suffix('.qc_report.json').unlink(missing_ok=True)
+                (self.store.media / f'{id}.qc_report.json').unlink(missing_ok=True)
         return self.redact(self.store.job(id))
 
     def config(self):
@@ -406,6 +641,22 @@ class Studio:
                 raise ValueError('Обновите черновик и прикрепите MP4.')
             if job['schedule'] and instant(job['schedule']) <= now() + timedelta(minutes=1):
                 raise ValueError('Укажите будущее время минимум через минуту.')
+            target = job.get('target') or 'youtube_ru'
+            if target == 'tiktok':
+                raise ValueError('Для публикации в TikTok откройте вкладку «TikTok» и подтвердите параметры выпуска вручную.')
+            if target in ('vk', 'youtube_en'):
+                if target == 'vk':
+                    cfg = self.store.get('vk-config', {}, secret=True) or {}
+                    if not (cfg.get('token') or cfg.get('refresh_token')):
+                        raise APIError(401, 'VK не подключён. Добавьте токен в разделе «Настройки».')
+                else:
+                    if not self.store.get('google-en-token', {}, secret=True).get('refresh_token'):
+                        raise APIError(401, 'YouTube EN не подключён. Импортируйте токен в разделе «Настройки».')
+                with self.store.connect() as db:
+                    self.store.update_job(db, id, {'state': 'sending', 'progress': 0, 'message': None})
+                self.worker = threading.Thread(target=self._upload_external, args=(id,), daemon=True)
+                self.worker.start()
+                return self.redact(self.store.job(id))
             channel = self.google.owned_channel()
             if data.get('channel') != channel['id'] or (job['channel'] and job['channel'] != channel['id']):
                 raise APIError(409, 'Выберите тот канал, который вы подтвердили для этого ролика.')

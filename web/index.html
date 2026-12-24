@@ -9,24 +9,51 @@
   <link rel="icon" type="image/png" sizes="64x64" href="/favicon-64.png">
   <link rel="apple-touch-icon" href="/kadr_icon_1024.png">
   <link rel="stylesheet" href="/style.css">
+  <script src="/i18n.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
   <aside class="sidebar">
-    <a class="brand" href="#overview"><img src="/kadr_icon_1024.png" alt="Кадр" width="32" height="32" style="border-radius:9px;display:block"><span>Кадр</span></a>
+    <a class="brand" href="#overview">
+      <img src="/kadr_icon_1024.png" alt="Кадр" width="32" height="32" class="brand-logo">
+      <span id="brand-name">Кадр</span>
+    </a>
     <nav aria-label="Разделы">
-      <a href="#overview"><span aria-hidden="true">▦</span>Обзор</a>
-      <a href="#ideas"><span aria-hidden="true">⌁</span>Поиск тем</a>
-      <a href="#drafts"><span aria-hidden="true">▤</span>Черновики</a>
-      <a href="#analytics"><span aria-hidden="true">▥</span>YouTube</a>
-      <a href="#tiktok"><span aria-hidden="true">♪</span>TikTok</a>
-      <a href="#settings"><span aria-hidden="true">⚙</span>Настройки</a>
+      <a href="#overview"><span class="nav-ico" aria-hidden="true">▦</span><span data-i18n="navOverview">Обзор</span></a>
+      <a href="#drafts"><span class="nav-ico" aria-hidden="true">▤</span><span data-i18n="navDrafts">Публикации</span></a>
+      <a href="#calendar"><span class="nav-ico" aria-hidden="true">◫</span><span data-i18n="navCalendar">Календарь</span></a>
+      <a href="#stats"><span class="nav-ico" aria-hidden="true">◔</span><span data-i18n="navStats">Аналитика</span></a>
+      <span class="nav-group" data-i18n="navPlatforms">Площадки</span>
+      <a href="#analytics"><span class="nav-ico plat-dot-ru" aria-hidden="true">▶</span><span data-i18n="navYt">YouTube</span></a>
+      <a href="#vk"><span class="nav-ico plat-dot-vk" aria-hidden="true">VK</span><span data-i18n="navVk">VK Видео</span></a>
+      <a href="#tiktok"><span class="nav-ico plat-dot-tt" aria-hidden="true">♪</span><span data-i18n="navTt">TikTok</span></a>
+      <span class="nav-group" data-i18n="navTools">Инструменты</span>
+      <a href="#ideas"><span class="nav-ico" aria-hidden="true">⌕</span><span data-i18n="navIdeas">Поиск тем</span></a>
+      <a href="#settings"><span class="nav-ico" aria-hidden="true">⚙</span><span data-i18n="navSettings">Настройки</span></a>
     </nav>
-    <div class="workspace"><span class="workspace-icon">K</span><div><strong id="channel-name">My Studio</strong><small>Creator Workspace</small></div></div>
-    <footer class="policy-links"><a href="/terms">Условия использования</a><a href="/privacy">Конфиденциальность</a></footer>
+    <div class="workspace">
+      <span class="workspace-icon" id="workspace-icon">E</span>
+      <div class="workspace-meta">
+        <strong id="channel-name">Empath</strong>
+        <small id="workspace-subtitle" data-i18n="studioSub">Локальная студия</small>
+      </div>
+    </div>
+    <footer class="policy-links">
+      <a href="/terms" data-i18n="terms">Условия использования</a>
+      <a href="/privacy" data-i18n="privacy">Конфиденциальность</a>
+    </footer>
   </aside>
   <main>
-    <header class="topbar"><span>Студия коротких видео</span><a class="connection" href="#settings" id="connection"><i></i>Локальный режим</a></header>
+    <header class="topbar">
+      <div class="topbar-title">
+        <span class="topbar-crumb" id="topbar-crumb" data-i18n="topbarCrumb">Студия коротких видео</span>
+        <span class="topbar-sep" aria-hidden="true">/</span>
+        <strong id="topbar-section">Обзор</strong>
+      </div>
+      <div class="topbar-status" id="topbar-status">
+        <a class="connection" href="#settings" id="connection"><i></i>Локальный режим</a>
+      </div>
+    </header>
     <div class="page" id="page" tabindex="-1">
       <div class="intro"><h1>Обзор</h1></div>
       <p class="muted" role="status">Загружаем студию…</p>
@@ -36,8 +63,12 @@
   <dialog id="dialog">
     <form method="dialog" id="dialog-form">
       <div id="dialog-content"></div>
-      <div class="actions"><button value="cancel" class="button secondary">Отмена</button><button value="approve" class="button primary">Отправить на YouTube</button></div>
+      <div class="actions">
+        <button value="cancel" class="button secondary" id="dialog-cancel" data-i18n="cancel">Отмена</button>
+        <button value="approve" class="button primary" id="dialog-confirm" data-i18n="confirm">Подтвердить</button>
+      </div>
     </form>
   </dialog>
+  <dialog id="wizard-dialog" class="wizard-dialog"></dialog>
 </body>
 </html>

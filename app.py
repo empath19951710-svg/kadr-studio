@@ -15,22 +15,28 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from cover_frames import extract_cover_frames, frame_file_path
 from google_api import APIError, VIDEO_ID, begin_login, now
 from platforms import (VK_DEFAULT_GROUP_ID, configure_vk, import_youtube_en_token,
-                       platforms_status, publish_tiktok_explicit, tiktok_creator_info)
+                       import_youtube_en_token_data, platforms_status, publish_tiktok_explicit,
+                       tiktok_creator_info)
 from preflight import preflight_job, preflight_store
+from stats import load_unified_stats, refresh_weekly_stats
 from studio import JOB_ID, Studio, video_summary
 from tiktok import TikTok
 
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'),
+          '/i18n.js': ('i18n.js', 'text/javascript'),
           '/style.css': ('style.css', 'text/css'), '/terms': ('terms.html', 'text/html'),
           '/privacy': ('privacy.html', 'text/html'),
           '/favicon.ico': ('favicon.ico', 'image/x-icon'),
           '/favicon-64.png': ('favicon-64.png', 'image/png'),
           '/kadr_icon_1024.png': ('kadr_icon_1024.png', 'image/png')}
-JOB_ROUTE = re.compile(rf'/api/drafts/({JOB_ID})(?:/(video|cover|upload|download|preview|auto|tiktok-post|preflight))?')
+JOB_ROUTE = re.compile(rf'/api/drafts/({JOB_ID})(?:/(video|cover|upload|download|preview|auto|tiktok-post|preflight|delete|crosspost|cover-frames|cover-from-frame|qc))?')
+FRAME_ROUTE = re.compile(rf'/api/drafts/({JOB_ID})/frame/([0-7])')
+DEFAULT_PREFS = {'profile_name': 'Empath', 'theme': 'dark', 'lang': 'ru', 'onboarding_done': False}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' "
        "https://i.ytimg.com https://*.ytimg.com https://*.tiktokcdn.com https://*.tiktokcdn-eu.com https://*.tiktokcdn-us.com; "
        "media-src 'self'; connect-src 'self'; "
@@ -163,14 +169,62 @@ class Handler(BaseHTTPRequestHandler):
             return studio.google.analytics(start.isoformat(), end.isoformat(), video, retention)
         if path == '/api/platforms' and not write:
             return platforms_status(studio.store, studio.google, tiktok)
+        if path == '/api/platforms/vk' and not write:
+            acct = studio.store.get('vk-account')
+            cfg = studio.store.get('vk-config', {}, secret=True) or {}
+            return {
+                'connected': bool((cfg.get('token') or cfg.get('refresh_token')) and acct),
+                'account': acct,
+                'auto_refresh': bool(cfg.get('refresh_token') and cfg.get('device_id')),
+            }
         if path == '/api/preflight' and not write:
             return preflight_store(studio.store)
+        if path == '/api/stats' and not write:
+            days = int(query.get('days', 30))
+            platform = query.get('platform', 'all')
+            return load_unified_stats(days=days, platform=platform)
+        if path == '/api/stats/refresh' and write:
+            body = self.json_body()
+            return refresh_weekly_stats(days=int(body.get('days', 30)), platform=body.get('platform', 'all'))
         if path == '/api/platforms/vk' and write:
             body = self.json_body()
-            return configure_vk(studio.store, body.get('token', ''), body.get('group_id', VK_DEFAULT_GROUP_ID))
+            return configure_vk(
+                studio.store,
+                body.get('token', ''),
+                body.get('group_id', VK_DEFAULT_GROUP_ID),
+                refresh_token=body.get('refresh_token'),
+                device_id=body.get('device_id'),
+                expires_in=body.get('expires_in'),
+                client_id=body.get('client_id'),
+            )
+        if path == '/api/preferences':
+            if not write:
+                saved = studio.store.get('preferences', {}) or {}
+                return {**DEFAULT_PREFS, **{k: saved[k] for k in DEFAULT_PREFS if k in saved}}
+            body = self.json_body()
+            saved = {**DEFAULT_PREFS, **(studio.store.get('preferences', {}) or {})}
+            if 'profile_name' in body:
+                name = str(body['profile_name']).strip()
+                if not (1 <= len(name) <= 40):
+                    raise ValueError('Имя профиля должно быть от 1 до 40 символов.')
+                saved['profile_name'] = name
+            if 'theme' in body:
+                if body['theme'] not in ('dark', 'light'):
+                    raise ValueError('Тема должна быть dark или light.')
+                saved['theme'] = body['theme']
+            if 'lang' in body:
+                if body['lang'] not in ('ru', 'en'):
+                    raise ValueError('Язык должен быть ru или en.')
+                saved['lang'] = body['lang']
+            if 'onboarding_done' in body:
+                saved['onboarding_done'] = bool(body['onboarding_done'])
+            studio.store.set('preferences', saved)
+            return saved
         if path == '/api/platforms/youtube-en/import' and write:
             body = self.json_body()
-            return import_youtube_en_token(studio.store, body.get('token_path', ''), body.get('channel_id'))
+            if isinstance(body.get('token_json'), dict):
+                return import_youtube_en_token_data(studio.store, body['token_json'])
+            return import_youtube_en_token(studio.store, body.get('token_path', ''))
         if path == '/api/publish-batch' and write:
             body = self.json_body(2 * 1024 * 1024)
             return studio.stage_local_batch(body.get('items') or [])
@@ -178,6 +232,15 @@ class Handler(BaseHTTPRequestHandler):
             return studio.sync()
         if path == '/api/drafts' and write:
             return studio.draft(self.json_body())
+        frame_match = FRAME_ROUTE.fullmatch(path)
+        if frame_match and not write:
+            id, idx = frame_match.groups()
+            try:
+                fpath = frame_file_path(studio.store.media, id, int(idx))
+            except FileNotFoundError as exc:
+                raise APIError(404, str(exc))
+            self.send_data(fpath.read_bytes(), 'image/jpeg')
+            return
         job_match = JOB_ROUTE.fullmatch(path)
         if job_match:
             id, action = job_match.groups()
@@ -187,6 +250,23 @@ class Handler(BaseHTTPRequestHandler):
                 return studio.attach(id, action, self.rfile, int(self.headers.get('Content-Length', 0)))
             if write and action == 'upload':
                 return studio.begin_upload(id, self.json_body())
+            if write and action == 'delete':
+                return studio.delete_draft(id)
+            if write and action == 'crosspost':
+                return studio.crosspost(id, self.json_body())
+            if write and action == 'cover-from-frame':
+                body = self.json_body()
+                return studio.set_cover_from_frame(id, body.get('index'))
+            if write and action == 'qc':
+                return studio.attach_qc(id, self.json_body())
+            if not write and action == 'cover-frames':
+                job = studio.store.job(id)
+                if not job:
+                    raise APIError(404, 'Черновик не найден.')
+                if not job.get('video'):
+                    raise ValueError('Сначала прикрепите MP4 к черновику.')
+                refresh = query.get('refresh') == '1'
+                return extract_cover_frames(studio.store.media, id, job['video'], refresh=refresh)
             if write and action == 'auto':
                 return studio.arm(id, self.json_body())
             if write and action == 'tiktok-post':
